@@ -8,7 +8,17 @@
 #include "common/common.h"
 
 #define CHILD_EXE "child.exe"
-#define PIPE1_CHANCE 80
+#define CHILD1_CHANCE 80 // chance (in percent) that a line is sent to child1
+
+typedef struct {
+    const char* label;    // "child1" or "child2"
+    HANDLE mapping;       // file mapping object: the memory shared with the child
+    SharedMemory* shared; // view of the mapping in the address space of the parent
+    HANDLE ready;         // event: the parent has put data into the memory
+    HANDLE empty;         // event: the child has taken the data, the memory is free
+    HANDLE process;
+    DWORD pid;
+} Child;
 
 static char* read_line_from_stdin(void) {
     size_t cap = 64;
@@ -65,13 +75,42 @@ static void set_inherit_descriptor(HANDLE handle, BOOL is_enable) {
     }
 }
 
-static HANDLE launch_child(const char* label, HANDLE handle_in, HANDLE handle_out, DWORD* pid) {
-    STARTUPINFOA si; // The description of how a new process should start
+static void check_created(HANDLE object, const char* error) {
+    if (object == NULL || GetLastError() == ERROR_ALREADY_EXISTS) {
+        fail(error, "parent");
+    }
+}
+
+static void create_shared_objects(Child* child) {
+    char name[128];
+    DWORD pid = GetCurrentProcessId();
+
+    make_object_name(name, sizeof(name), pid, child->label, "memory");
+    child->mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL,
+        PAGE_READWRITE, 0, sizeof(SharedMemory), name);
+    check_created(child->mapping, "CreateFileMapping");
+
+    child->shared = (SharedMemory *) MapViewOfFile(child->mapping,
+        FILE_MAP_WRITE, 0, 0, sizeof(SharedMemory));
+    if (child->shared == NULL) {
+        fail("MapViewOfFile", "parent");
+    }
+
+    make_object_name(name, sizeof(name), pid, child->label, "ready");
+    child->ready = CreateEventA(NULL, FALSE, FALSE, name);
+    check_created(child->ready, "CreateEvent (ready)");
+
+    make_object_name(name, sizeof(name), pid, child->label, "empty");
+    child->empty = CreateEventA(NULL, FALSE, TRUE, name);
+    check_created(child->empty, "CreateEvent (empty)");
+}
+
+static void launch_child(Child* child, HANDLE output) {
+    STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     char cmdline[512];
 
-    set_inherit_descriptor(handle_in,  TRUE);
-    set_inherit_descriptor(handle_out, TRUE);
+    set_inherit_descriptor(output, TRUE);
 
     /**
      * ZeroMemory makes every field be NULL except defined ones.
@@ -81,32 +120,92 @@ static HANDLE launch_child(const char* label, HANDLE handle_in, HANDLE handle_ou
 
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = handle_in;
-    si.hStdOutput = handle_out;
+    si.hStdInput = NULL; // the child gets its data from the shared memory
+    si.hStdOutput = output;
     si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
 
     ZeroMemory(&pi, sizeof(pi));
 
-    // snprintf fills string with the message
-    snprintf(cmdline, sizeof(cmdline), "\"%s\" %s", CHILD_EXE, label);
+    snprintf(cmdline, sizeof(cmdline), "\"%s\" %s %lu", CHILD_EXE, child->label,
+             (unsigned long) GetCurrentProcessId());
 
     if (!CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
         fail("CreateProcess (launch " CHILD_EXE ")", "parent");
     }
 
-    set_inherit_descriptor(handle_in,  FALSE);
-    set_inherit_descriptor(handle_out, FALSE);
+    set_inherit_descriptor(output, FALSE);
 
     CloseHandle(pi.hThread);
-    *pid = pi.dwProcessId;
+    child->process = pi.hProcess;
+    child->pid = pi.dwProcessId;
+}
 
-    return pi.hProcess;
+static void wait_for_empty(Child* child) {
+    HANDLE objects[2] = { child->process, child->empty };
+    DWORD result = WaitForMultipleObjects(2, objects, FALSE, INFINITE);
+    DWORD code = 0;
+
+    if (result == WAIT_OBJECT_0 + 1) {
+        return;
+    }
+    if (result != WAIT_OBJECT_0) {
+        fail("WaitForMultipleObjects", "parent");
+    }
+
+    GetExitCodeProcess(child->process, &code);
+    fprintf(stderr, "[parent] ERROR: %s (PID=%lu) terminated unexpectedly "
+            "with code %lu\n", child->label, (unsigned long) child->pid,
+            (unsigned long) code);
+    fflush(stderr);
+    ExitProcess(1);
+}
+
+static void send_to_child(Child* child, const char* data, size_t size) {
+    while (size > 0) {
+        DWORD chunk = size < SHARED_DATA_SIZE ? (DWORD) size : SHARED_DATA_SIZE;
+
+        wait_for_empty(child);
+
+        memcpy(child->shared->data, data, chunk);
+        child->shared->length = chunk;
+
+        if (!SetEvent(child->ready)) {
+            fail("SetEvent (ready)", "parent");
+        }
+
+        data += chunk;
+        size -= chunk;
+    }
+}
+
+static void finish_child(Child* child) {
+    wait_for_empty(child);
+
+    child->shared->finished = 1;
+    child->shared->length = 0;
+
+    if (!SetEvent(child->ready)) {
+        fail("SetEvent (ready)", "parent");
+    }
+}
+
+static void close_child(Child* child) {
+    if (!UnmapViewOfFile(child->shared)) {
+        fail("UnmapViewOfFile", "parent");
+    }
+
+    CloseHandle(child->mapping);
+    CloseHandle(child->ready);
+    CloseHandle(child->empty);
+    CloseHandle(child->process);
 }
 
 int main(void) {
-    HANDLE pipe1_r, pipe1_w, pipe2_r, pipe2_w, file1, file2, child1, child2;
+    Child child1 = { .label = "child1" };
+    Child child2 = { .label = "child2" };
+    HANDLE file1, file2;
 
-    DWORD pid1 = 0, pid2 = 0, code1 = 0, code2 = 0;
+    DWORD code1 = 0, code2 = 0;
     char* name1, *name2, *line;
     unsigned long sent1 = 0, sent2 = 0;
 
@@ -134,13 +233,6 @@ int main(void) {
         return 1;
     }
 
-    if (!CreatePipe(&pipe1_r, &pipe1_w, NULL, 0)) {
-        fail("CreatePipe (pipe1)", "parent");
-    }
-    if (!CreatePipe(&pipe2_r, &pipe2_w, NULL, 0)) {
-        fail("CreatePipe (pipe2)", "parent");
-    }
-
     file1 = CreateFileA(name1, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file1 == INVALID_HANDLE_VALUE) {
         fail("CreateFile (file for child1)", "parent");
@@ -153,15 +245,16 @@ int main(void) {
         return 1;
     }
 
-    child1 = launch_child("child1", pipe1_r, file1, &pid1);
-    child2 = launch_child("child2", pipe2_r, file2, &pid2);
+    create_shared_objects(&child1);
+    create_shared_objects(&child2);
 
-    fprintf(stderr, "[parent] child1 PID=%lu -> %s\n", (unsigned long) pid1, name1);
-    fprintf(stderr, "[parent] child2 PID=%lu -> %s\n", (unsigned long) pid2, name2);
+    launch_child(&child1, file1);
+    launch_child(&child2, file2);
+
+    fprintf(stderr, "[parent] child1 PID=%lu -> %s\n", (unsigned long) child1.pid, name1);
+    fprintf(stderr, "[parent] child2 PID=%lu -> %s\n", (unsigned long) child2.pid, name2);
     fflush(stderr);
 
-    CloseHandle(pipe1_r);
-    CloseHandle(pipe2_r);
     CloseHandle(file1);
     CloseHandle(file2);
 
@@ -171,12 +264,12 @@ int main(void) {
     fflush(stderr);
 
     while ((line = read_line_from_stdin()) != NULL) {
-        int to_first = (rand() % 100) < PIPE1_CHANCE;
-        HANDLE target = to_first ? pipe1_w : pipe2_w;
+        int to_first = (rand() % 100) < CHILD1_CHANCE;
+        Child* target = to_first ? &child1 : &child2;
         size_t len = strlen(line);
 
-        write_all(target, line, len, to_first ? "WriteFile (pipe1)" : "WriteFile (pipe2)", "parent");
-        write_all(target, "\n", 1, to_first ? "WriteFile (pipe1)" : "WriteFile (pipe2)", "parent");
+        line[len] = '\n';
+        send_to_child(target, line, len + 1);
 
         if (to_first) {
             sent1++;
@@ -184,39 +277,40 @@ int main(void) {
             sent2++;
         }
 
-        fprintf(stderr, "[parent] line (%u symbols) -> %s\n", (unsigned)len, to_first ? "pipe1" : "pipe2");
+        fprintf(stderr, "[parent] line (%u symbols) -> %s\n", (unsigned)len, target->label);
         fflush(stderr);
 
         free(line);
     }
 
-    CloseHandle(pipe1_w);
-    CloseHandle(pipe2_w);
+    finish_child(&child1);
+    finish_child(&child2);
 
-    if (WaitForSingleObject(child1, INFINITE) == WAIT_FAILED) {
+    if (WaitForSingleObject(child1.process, INFINITE) == WAIT_FAILED) {
         fail("WaitForSingleObject (child1)", "parent");
     }
-    if (WaitForSingleObject(child2, INFINITE) == WAIT_FAILED) {
+    if (WaitForSingleObject(child2.process, INFINITE) == WAIT_FAILED) {
         fail("WaitForSingleObject (child2)", "parent");
     }
 
-    if (!GetExitCodeProcess(child1, &code1)) {
+    if (!GetExitCodeProcess(child1.process, &code1)) {
         fail("GetExitCodeProcess (child1)", "parent");
     }
-    if (!GetExitCodeProcess(child2, &code2)) {
+    if (!GetExitCodeProcess(child2.process, &code2)) {
         fail("GetExitCodeProcess (child2)", "parent");
     }
 
-    fprintf(stderr, "[parent] sent: pipe1 = %lu, pipe2 = %lu (Overall %lu)\n", sent1, sent2, sent1 + sent2);
-    fprintf(stderr, "[parent] child1 (PID=%lu) finished with code %lu\n", (unsigned long) pid1, (unsigned long) code1);
-    fprintf(stderr, "[parent] child2 (PID=%lu) finished with code %lu\n", (unsigned long) pid2, (unsigned long) code2);
+    fprintf(stderr, "[parent] sent: child1 = %lu, child2 = %lu (Overall %lu)\n", sent1, sent2, sent1 + sent2);
+    fprintf(stderr, "[parent] child1 (PID=%lu) finished with code %lu\n", (unsigned long) child1.pid, (unsigned long) code1);
+    fprintf(stderr, "[parent] child2 (PID=%lu) finished with code %lu\n", (unsigned long) child2.pid, (unsigned long) code2);
+    fflush(stderr);
 
-    CloseHandle(child1);
-    CloseHandle(child2);
+    close_child(&child1);
+    close_child(&child2);
     free(name1);
     free(name2);
     name1 = NULL;
     name2 = NULL;
 
-    return 0;
+    return (code1 == 0 && code2 == 0) ? 0 : 1;
 }

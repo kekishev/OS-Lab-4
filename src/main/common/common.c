@@ -10,7 +10,8 @@ void fail(const char *error, const char* level_name) {
     char *text = NULL;
 
     FormatMessageA(
-    FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+        FORMAT_MESSAGE_IGNORE_INSERTS | FORMAT_MESSAGE_MAX_WIDTH_MASK,
         NULL,
         code,
         MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), // Language of the message
@@ -19,7 +20,8 @@ void fail(const char *error, const char* level_name) {
         NULL
         );
 
-    fprintf(stderr, "[%s] ERROR: %s. Code %lu: %s\n", level_name, error, (unsigned long) code, text ? text : "(Description is unreachable)");
+    fprintf(stderr, "[%s] ERROR: %s. Code %lu: %s\n", level_name, error,
+            (unsigned long) code, text ? text : "(Description is unreachable)");
     fflush(stderr);
 
     if (text) {
@@ -54,4 +56,8 @@ void write_all(HANDLE place_to_write, const void* data, size_t size, const char*
         text_to_write += number_of_written_bytes;
         size -= number_of_written_bytes;
     }
+}
+
+void make_object_name(char* name, size_t size, DWORD parent_pid, const char* child_label, const char* object) {
+    snprintf(name, size, "Local\\os_lab4_%lu_%s_%s", (unsigned long) parent_pid, child_label, object);
 }
